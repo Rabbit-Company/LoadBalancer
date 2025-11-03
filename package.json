@@ -2,7 +2,7 @@
 	"name": "loadbalancer",
 	"version": "1.0.0",
 	"devDependencies": {
-		"wrangler": "2.6.1"
+		"wrangler": "4.45.3"
 	},
 	"private": true,
 	"scripts": {
