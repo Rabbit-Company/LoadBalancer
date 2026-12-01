@@ -2,11 +2,11 @@
 	"name": "loadbalancer",
 	"version": "1.0.0",
 	"devDependencies": {
-		"wrangler": "4.45.3"
+		"wrangler": "4.170.0"
 	},
 	"private": true,
 	"scripts": {
 		"start": "wrangler dev",
-		"deploy": "wrangler publish"
+		"deploy": "wrangler deploy"
 	}
 }

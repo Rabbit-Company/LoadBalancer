@@ -18,7 +18,7 @@ WEIGHTS = [
 ]
 
 # To monitor specific endpoint for health checks
-ENDPOINT = "/?action=getInfo"
+ENDPOINT = "/health"
 
 # Choose Load Balancing algorithm
 # 	Static:

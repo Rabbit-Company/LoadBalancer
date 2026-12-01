@@ -1,5 +1,9 @@
 const cache = caches.default;
 
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const UNREACHABLE = new Set([502, 503, 521, 522, 523]);
+const UNFINISHED = new Set([504, 520, 524]);
+
 function getConfig(env) {
 	return {
 		// Health check settings
@@ -26,7 +30,7 @@ function getConfig(env) {
 		// Core settings
 		origins: env.ORIGINS || [],
 		weights: env.WEIGHTS || [],
-		endpoint: env.ENDPOINT || "/?action=getInfo",
+		endpoint: env.ENDPOINT || "/health",
 		balancingAlgo: parseInt(env.BALANCING_ALGO || 0),
 	};
 }
@@ -111,10 +115,48 @@ async function getHealthyOrigins(config, ctx) {
 	return healthyOrigins.length > 0 ? healthyOrigins : config.origins;
 }
 
+function assignmentKey(request, hashedIP) {
+	return `https://${new URL(request.url).host}/__assignment/${hashedIP}`;
+}
+
+function isSafe(request) {
+	return SAFE_METHODS.has(request.method);
+}
+
+function shouldTryAnotherOrigin(request, status) {
+	return UNREACHABLE.has(status) || (isSafe(request) && UNFINISHED.has(status));
+}
+
+function canRetryAfterError(request, error) {
+	return isSafe(request) || error?.name !== "TimeoutError";
+}
+
+function forward(request, origin, body, timeout) {
+	const url = new URL(request.url);
+	const target = new Request(origin + url.pathname + url.search, {
+		method: request.method,
+		headers: request.headers,
+		body,
+		redirect: "manual",
+	});
+
+	return fetch(target, { signal: AbortSignal.timeout(timeout) });
+}
+
+function unavailable(config) {
+	return new Response("All servers are currently unavailable. Please try again later.", {
+		status: 503,
+		headers: {
+			"Retry-After": String(config.retryAfterSeconds),
+			"Cache-Control": "no-cache, no-store, must-revalidate",
+		},
+	});
+}
+
 async function getUserOrigin(request, config, ctx, hashedIP) {
 	let userOrigin = null;
 
-	let cacheKey = request.url + "?key=" + hashedIP;
+	let cacheKey = assignmentKey(request, hashedIP);
 	let res = await cache.match(cacheKey);
 	if (res) userOrigin = await res.text();
 
@@ -151,7 +193,7 @@ async function getUserOrigin(request, config, ctx, hashedIP) {
 }
 
 async function fallbackServer(request, config, ctx, hashedIP, fbServer) {
-	let cacheKey = request.url + "?key=" + hashedIP;
+	let cacheKey = assignmentKey(request, hashedIP);
 
 	await cache.delete(cacheKey);
 
@@ -164,7 +206,7 @@ async function fallbackServer(request, config, ctx, hashedIP, fbServer) {
 	});
 }
 
-async function changeOrigin(request, config, ctx, hashedIP, userOrigin, params) {
+async function changeOrigin(request, config, ctx, hashedIP, userOrigin, body) {
 	const healthyOrigins = await getHealthyOrigins(config, ctx);
 
 	let alternativeOrigins = healthyOrigins.filter((origin) => origin !== userOrigin);
@@ -176,37 +218,22 @@ async function changeOrigin(request, config, ctx, hashedIP, userOrigin, params) 
 	const attempts = Math.min(config.maxFailoverAttempts, alternativeOrigins.length);
 
 	for (let i = 0; i < attempts; i++) {
-		const newOrigin = alternativeOrigins[i] || getRandomOrigin(config, alternativeOrigins);
-		let req = new Request(newOrigin + "/?" + params, request);
-		req.headers.set("Origin", new URL(newOrigin + "/?" + params).origin);
+		const newOrigin = alternativeOrigins[i];
 
 		try {
-			const responseFB = await fetch(req, {
-				signal: AbortSignal.timeout(config.failoverRequestTimeout),
-			});
+			const response = await forward(request, newOrigin, body, config.failoverRequestTimeout);
 
-			if (responseFB.ok || responseFB.status === 429) {
+			if (!shouldTryAnotherOrigin(request, response.status)) {
 				await fallbackServer(request, config, ctx, hashedIP, newOrigin);
-				return responseFB;
+				return response;
 			}
 		} catch (error) {
-			// Continue to next origin on error
-			continue;
+			if (!canRetryAfterError(request, error)) break;
 		}
 	}
 
-	if (config.errorResponseOnFailure) {
-		return new Response("All servers are currently unavailable. Please try again later.", {
-			status: 503,
-			headers: {
-				"Retry-After": String(config.retryAfterSeconds),
-				"Cache-Control": "no-cache, no-store, must-revalidate",
-			},
-		});
-	} else {
-		// Fallback to redirect to a random origin
-		return Response.redirect(getRandomOrigin(config));
-	}
+	if (config.errorResponseOnFailure || !isSafe(request)) return unavailable(config);
+	return Response.redirect(getRandomOrigin(config));
 }
 
 export default {
@@ -219,35 +246,27 @@ export default {
 		let hashedIP = await hash("rabbitcompany" + IP + date, "SHA-256");
 		let userOrigin = await getUserOrigin(request, config, ctx, hashedIP);
 
-		if (request.url.includes("?")) {
-			let params = request.url.split("?")[1];
+		const url = new URL(request.url);
+		if (request.method === "GET" && url.pathname === "/" && url.search === "") return Response.redirect(userOrigin);
 
-			let req = new Request(userOrigin + "/?" + params, request);
-			req.headers.set("Origin", new URL(userOrigin + "/?" + params).origin);
+		const body = isSafe(request) ? null : await request.arrayBuffer();
 
-			try {
-				const response = await fetch(req, {
-					signal: AbortSignal.timeout(config.requestTimeout),
-				});
+		try {
+			const response = await forward(request, userOrigin, body, config.requestTimeout);
 
-				if (!response.ok || (response.status != 200 && response.status != 429)) {
-					return await changeOrigin(request, config, ctx, hashedIP, userOrigin, params);
-				}
-
-				// Update TTL for successful requests (extend session)
+			if (!shouldTryAnotherOrigin(request, response.status)) {
 				ctx.waitUntil(
 					env.KV.put(hashedIP, userOrigin, {
 						expirationTtl: config.extendedAssignmentTTL,
-					})
+					}),
 				);
 
 				return response;
-			} catch (error) {
-				// On timeout or fetch error, try to change origin
-				return await changeOrigin(request, config, ctx, hashedIP, userOrigin, params);
 			}
-		} else {
-			return Response.redirect(userOrigin);
+		} catch (error) {
+			if (!canRetryAfterError(request, error)) return unavailable(config);
 		}
+
+		return await changeOrigin(request, config, ctx, hashedIP, userOrigin, body);
 	},
 };
